@@ -24,6 +24,41 @@ logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_SECONDS = 2
 FILE_PROCESSING_TIMEOUT_SECONDS = 180
+TRANSIENT_HTTP_CODES = {500, 502, 503, 504}
+NON_RETRYABLE_HTTP_CODES = {400, 401, 403, 404, 429}
+RETRY_DELAYS_SECONDS = (3, 6, 12)
+TRANSIENT_ERROR_MARKERS = (
+    "503",
+    "unavailable",
+    "high demand",
+    "overloaded",
+    "internal",
+    "deadline_exceeded",
+)
+
+
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    """Return True only for temporary server/network errors worth retrying."""
+    code = getattr(exc, "code", None)
+    if code is None:
+        code = getattr(exc, "status_code", None)
+    if code is not None:
+        try:
+            code_int = int(code)
+            if code_int in NON_RETRYABLE_HTTP_CODES:
+                return False
+            if code_int in TRANSIENT_HTTP_CODES:
+                return True
+        except (TypeError, ValueError):
+            pass
+
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+
+    msg = str(exc).lower()
+    if any(f"{c} " in msg for c in NON_RETRYABLE_HTTP_CODES):
+        return False
+    return any(marker in msg for marker in TRANSIENT_ERROR_MARKERS)
 
 
 class VodReviewResult(BaseModel):
@@ -154,10 +189,68 @@ class ValorantCoachAnalyzer:
         api_key: str,
         model: str = "gemini-4-hydrogen",
         player_rank: str = "Diamond",
+        fallback_model: str | None = None,
     ) -> None:
         self.client = genai.Client(api_key=api_key)
         self.model = model
         self.player_rank = player_rank
+        cleaned_fallback = (fallback_model or "").strip()
+        self.fallback_model = (
+            cleaned_fallback if cleaned_fallback and cleaned_fallback != model else None
+        )
+
+    async def _generate_content_with_retry(
+        self,
+        *,
+        contents: Any,
+        config: types.GenerateContentConfig,
+    ) -> Any:
+        """Call generate_content with exponential backoff retry and optional fallback model."""
+        models_to_try = [self.model]
+        if self.fallback_model:
+            models_to_try.append(self.fallback_model)
+
+        last_exc: Exception | None = None
+        for model_idx, model_name in enumerate(models_to_try):
+            total_attempts = len(RETRY_DELAYS_SECONDS) + 1
+            for attempt in range(total_attempts):
+                try:
+                    return await self.client.aio.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=config,
+                    )
+                except Exception as exc:
+                    last_exc = exc
+                    if not _is_transient_gemini_error(exc):
+                        raise
+
+                    if attempt < len(RETRY_DELAYS_SECONDS):
+                        delay = RETRY_DELAYS_SECONDS[attempt]
+                        logger.warning(
+                            "Transient Gemini error on model=%s (attempt %d/%d): %s — retrying in %ds",
+                            model_name,
+                            attempt + 1,
+                            total_attempts,
+                            str(exc)[:200],
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                    elif model_idx < len(models_to_try) - 1:
+                        next_model = models_to_try[model_idx + 1]
+                        logger.warning(
+                            "Exhausted retries on model=%s (%s) — falling back to model=%s",
+                            model_name,
+                            str(exc)[:200],
+                            next_model,
+                        )
+                        break
+                    else:
+                        raise
+
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("Không có model Gemini khả dụng để gọi API.")
 
     async def _wait_for_active_file(self, file_name: str) -> Any:
         """Poll Gemini File API until the uploaded video transitions to ACTIVE."""
@@ -216,8 +309,7 @@ class ValorantCoachAnalyzer:
                 self.model,
                 self.player_rank,
             )
-            response = await self.client.aio.models.generate_content(
-                model=self.model,
+            response = await self._generate_content_with_retry(
                 contents=[uploaded_file, build_vod_user_prompt(user_context)],
                 config=config,
             )
@@ -266,8 +358,7 @@ class ValorantCoachAnalyzer:
             temperature=0.4,
         )
 
-        response = await self.client.aio.models.generate_content(
-            model=self.model,
+        response = await self._generate_content_with_retry(
             contents=contents,
             config=config,
         )

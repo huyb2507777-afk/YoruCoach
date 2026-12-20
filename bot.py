@@ -193,12 +193,18 @@ class ValorantCoachBot(discord.Client):
         await super().close()
 
     async def on_ready(self) -> None:
+        fallback_info = (
+            f" | Fallback={self.analyzer.fallback_model}"
+            if self.analyzer.fallback_model
+            else ""
+        )
         logger.info(
-            "Bot logged in as %s (id=%s) | Target channel=%s | Model=%s | Rank=%s",
+            "Bot logged in as %s (id=%s) | Target channel=%s | Model=%s%s | Rank=%s",
             self.user,
             self.user.id if self.user else "unknown",
             self.target_channel_id,
             self.analyzer.model,
+            fallback_info,
             self.analyzer.player_rank,
         )
 
@@ -388,6 +394,7 @@ def main() -> None:
         raise RuntimeError("TARGET_CHANNEL_ID phải là một số nguyên (Channel ID).") from exc
 
     gemini_model = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+    gemini_fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", "").strip() or None
     player_rank = os.getenv("PLAYER_RANK", "Diamond").strip() or "Diamond"
     port = int(os.getenv("PORT", "7860").strip() or "7860")
 
@@ -395,6 +402,7 @@ def main() -> None:
         api_key=gemini_api_key,
         model=gemini_model,
         player_rank=player_rank,
+        fallback_model=gemini_fallback_model,
     )
     bot = ValorantCoachBot(
         target_channel_id=target_channel_id,
