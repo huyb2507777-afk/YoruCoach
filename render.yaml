@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: yoru-coach
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: DISCORD_BOT_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TARGET_CHANNEL_ID
+        value: "1584016597587198063"
+      - key: GEMINI_MODEL
+        value: "gemini-4-hydrogen"
+      - key: PLAYER_RANK
+        value: "Diamond 2"
+      - key: PORT
+        value: "7860"
